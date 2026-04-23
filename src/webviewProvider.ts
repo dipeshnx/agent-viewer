@@ -62,9 +62,9 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
     this.startAutoRefresh();
   }
 
-  /** Manually pushes the current agent list to the webview. Used by command palette refresh. */
+  /** Forces a re-scan of session files and re-renders the sidebar. */
   refresh(): void {
-    this.postAgents();
+    void this.agentService.refresh();
   }
 
   /** Serializes the agent tree and posts a `render` message to the webview. */
@@ -104,6 +104,9 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
       case 'previewTranscript':
         openTranscriptPreview(agent);
         return;
+      case 'openJsonl':
+        await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(agent.transcriptPath));
+        return;
       case 'openFolder':
         await this.openFolder(agent);
         return;
@@ -121,12 +124,17 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
     await vscode.commands.executeCommand('vscode.openFolder', uri, { forceNewWindow: true });
   }
 
+  private agentDisplayName(agent: Agent): string {
+    const d = agent.details;
+    return d?.customTitle || d?.aiTitle || d?.latestUserPrompt || agent.projectName;
+  }
+
   /** Finds the Claude process(es) for the agent's cwd and prompts the user before sending SIGTERM. */
   private async stopAgent(agent: Agent): Promise<void> {
     const matches = await findAgentPids(agent.cwd);
     if (matches.length === 0) {
       vscode.window.showWarningMessage(
-        `No running Claude process found for ${agent.projectName}.`,
+        `No running Claude process found for ${this.agentDisplayName(agent)}.`,
       );
       return;
     }
@@ -142,7 +150,7 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
       pid = pick.pid;
     }
     const answer = await vscode.window.showWarningMessage(
-      `Stop Claude process for "${agent.projectName}" (pid ${pid})?`,
+      `Stop Claude process for "${this.agentDisplayName(agent)}" (pid ${pid})?`,
       { modal: true },
       'Stop',
     );
@@ -158,7 +166,7 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
   /** Prompts for confirmation then deletes the transcript file and evicts the agent from all caches. */
   private async deleteAgent(agent: Agent): Promise<void> {
     const answer = await vscode.window.showWarningMessage(
-      `Delete transcript for "${agent.projectName}"?`,
+      `Delete transcript for "${this.agentDisplayName(agent)}"?`,
       { modal: true },
       'Delete',
     );
@@ -221,6 +229,11 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
     .status-dot.running { background: #3fb950; box-shadow: 0 0 4px rgba(63,185,80,0.5); }
     .status-dot.idle    { background: #d29922; }
     .status-dot.done    { background: #6e7681; }
+    .sub-active-dot {
+      display: inline-block; flex-shrink: 0;
+      width: 4px; height: 4px; border-radius: 50%;
+      background: #3fb950;
+    }
 
     .card {
       background: var(--vscode-editor-background);
@@ -272,8 +285,6 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
       display: none;
       align-items: center;
       gap: 2px;
-      position: absolute;
-      right: 8px;
     }
 
     .card-path {
@@ -356,8 +367,6 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
       display: none;
       align-items: center;
       gap: 2px;
-      position: absolute;
-      right: 8px;
     }
 
     .action-btn {
@@ -398,8 +407,10 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
     .archive-label { flex: 1; }
     .archive-count { color: var(--vscode-disabledForeground); flex-shrink: 0; }
 
-    .archive-body { display: none; opacity: 0.65; }
+    .archive-body { display: none; opacity: 0.8; }
     .archive-section.open > .archive-body { display: block; }
+    /* done-sub dimming is for live parents' finished subs; inside archive, the archive-body opacity already handles it. */
+    .archive-body .sub-row.done-sub { opacity: 1; }
   </style>
 </head>
 <body>
@@ -442,7 +453,8 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
     }
 
     function renderActionBtns(stopBtn) {
-      return '<button class="action-btn" data-act="previewTranscript" title="Preview">\ud83d\udcac</button>' +
+      return '<button class="action-btn" data-act="previewTranscript" title="Preview transcript">\ud83d\udcac</button>' +
+        '<button class="action-btn" data-act="openJsonl" title="Open raw JSONL">\ud83d\udcc4</button>' +
         '<button class="action-btn" data-act="openFolder" title="Open folder">\ud83d\udcc1</button>' +
         stopBtn +
         '<button class="action-btn danger" data-act="delete" title="Delete">\u2715</button>';
@@ -467,11 +479,8 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
     function renderCard(parent, now) {
       const key = 'parent:' + parent.sessionId;
       const allSubs = parent.subagents || [];
-      const activeSubs = allSubs.filter(s => s.state !== 'done');
       const effState = parentEffectiveState(parent);
-      const subsOpen = openSections[key + ':subs'] !== undefined
-        ? openSections[key + ':subs']
-        : effState === 'running' && activeSubs.length > 0;
+      const subsOpen = openSections[key + ':subs'] || false;
 
       const d = parent.details || {};
       const prompt = d.customTitle || d.aiTitle || d.latestUserPrompt || d.lastPrompt || null;
@@ -481,13 +490,15 @@ export class AgentWebviewProvider implements vscode.WebviewViewProvider {
         ? '<button class="action-btn danger" data-act="stop" title="Stop">\u25a0</button>'
         : '';
 
-      const subSection = activeSubs.length > 0
+      const activeSubs = allSubs.filter(s => s.state !== 'done');
+      const subSection = allSubs.length > 0
         ? '<div class="sub-toggle" data-sub-key="' + esc(key) + '">' +
             '<span class="sub-caret">\u25b6</span>' +
-            '<span>' + activeSubs.length + ' subagent' + (activeSubs.length !== 1 ? 's' : '') + '</span>' +
+            '<span>' + allSubs.length + ' subagent' + (allSubs.length !== 1 ? 's' : '') + '</span>' +
+            (activeSubs.length > 0 ? '<span class="sub-active-dot" title="' + activeSubs.length + ' active"></span>' : '') +
           '</div>' +
           '<div class="sub-list">' +
-            activeSubs.slice().sort((a, b) => b.mtimeMs - a.mtimeMs).map(s => renderSubRow(s, now)).join('') +
+            allSubs.slice().sort((a, b) => b.mtimeMs - a.mtimeMs).map(s => renderSubRow(s, now)).join('') +
           '</div>'
         : '';
 

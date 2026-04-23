@@ -15,7 +15,7 @@ import * as fsp from 'fs/promises';
 import * as vscode from 'vscode';
 import chokidar from 'chokidar';
 import { Agent, AgentDetails, AgentState, RawEvent, ToolCallSummary } from './types';
-import { buildTree } from './agentTree';
+import { buildTree, parentSessionIdFromPath } from './agentTree';
 import { logError, logInfo } from './logger';
 
 const PROJECTS_ROOT = path.join(os.homedir(), '.claude', 'projects');
@@ -44,6 +44,9 @@ export class AgentService {
   private watcher?: chokidar.FSWatcher;
   private debounceTimer?: NodeJS.Timeout;
   private tickTimer?: NodeJS.Timeout;
+  // Pending unlink timers keyed by file path. An 'add' event for the same path
+  // cancels the timer before it fires, handling atomic-write rename sequences.
+  private pendingDrops = new Map<string, NodeJS.Timeout>();
   private _ready = false;
   private _onDidChange = new vscode.EventEmitter<Agent[]>();
   readonly onDidChange = this._onDidChange.event;
@@ -64,26 +67,9 @@ export class AgentService {
   }
 
   private async initialize(): Promise<void> {
-    if (!fs.existsSync(PROJECTS_ROOT)) {
-      this._ready = true;
-      this._onDidChange.fire([]);
-      return;
-    }
-
-    // Recursive readdir to find all .jsonl files at any depth.
-    // Subagents live at PROJECTS_ROOT/<project>/<session>/subagents/<session>.jsonl
-    // so a two-level scan misses them. Stats run fully in parallel after.
     const now = Date.now();
     try {
-      const entries = await fsp.readdir(PROJECTS_ROOT, { recursive: true, withFileTypes: true });
-      const allFiles = entries
-        .filter(e => e.isFile() && e.name.endsWith('.jsonl'))
-        .map(e => {
-          // Node 20+ uses `parentPath`; older versions used `path`. Support both.
-          const dirent = e as fs.Dirent & { parentPath?: string; path?: string };
-          const dir = dirent.parentPath ?? dirent.path ?? '';
-          return path.join(dir, e.name);
-        });
+      const allFiles = await findJsonlFiles(PROJECTS_ROOT);
       const STAT_BATCH = 50;
       const statResults: Array<{ path: string; stat: fs.Stats } | null> = [];
       for (let i = 0; i < allFiles.length; i += STAT_BATCH) {
@@ -108,7 +94,7 @@ export class AgentService {
       // Archives: process in batches to avoid exhausting file descriptors.
       const BATCH = 20;
       for (let i = 0; i < archiveFiles.length; i += BATCH) {
-        await Promise.all(archiveFiles.slice(i, i + BATCH).map(({ path: p, stat }) => this.processFile(p, stat, true)));
+        await Promise.all(archiveFiles.slice(i, i + BATCH).map(({ path: p, stat }) => this.processFile(p, stat)));
         this.scheduleEmit();
       }
     } catch (err) { logError('initialize', err); }
@@ -127,10 +113,35 @@ export class AgentService {
       awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 50 },
     });
     this.watcher
-      .on('add',    (p, stats) => { void this.processFile(p, stats); })
+      .on('add',    (p, stats) => {
+        // Cancel any pending drop for this path (atomic-write rename sequence).
+        const t = this.pendingDrops.get(p);
+        if (t) { clearTimeout(t); this.pendingDrops.delete(p); }
+        void this.processFile(p, stats);
+      })
       .on('change', (p, stats) => { void this.processFile(p, stats); })
-      .on('unlink', (p)        => this.dropFile(p))
+      .on('unlink', (p)        => {
+        // Defer removal to absorb atomic rename (unlink → add within ~500ms).
+        const t = setTimeout(() => {
+          this.pendingDrops.delete(p);
+          this.dropFile(p);
+        }, 500);
+        this.pendingDrops.set(p, t);
+      })
       .on('error',  (err)      => logError('watcher', err));
+  }
+
+  /**
+   * Scans the projects directory for any new session files not yet tracked,
+   * then re-processes all known files to pick up any changes. Fires onDidChange
+   * when complete. Used by the sidebar refresh button.
+   */
+  async refresh(): Promise<void> {
+    try {
+      const allFiles = await findJsonlFiles(PROJECTS_ROOT);
+      await Promise.all(allFiles.map(f => this.processFile(f)));
+      this.scheduleEmit();
+    } catch (err) { logError('refresh', err); }
   }
 
   /** Returns all known agents sorted by most-recently-modified first. */
@@ -142,19 +153,14 @@ export class AgentService {
 
   /**
    * Parses (or re-parses) a single transcript file and upserts the resulting
-   * Agent into the in-memory map. In archive mode, skips the expensive full-file
-   * title scan since only tail events are needed for old sessions.
+   * Agent into the in-memory map. Title scan runs once per session and is cached.
    */
-  private async processFile(filePath: string, stats?: fs.Stats, archiveMode = false): Promise<void> {
+  private async processFile(filePath: string, stats?: fs.Stats): Promise<void> {
     try {
       const stat = stats ?? await fsp.stat(filePath);
       const sessionId = sessionIdFromPath(filePath);
       if (!this.titleCache.has(sessionId)) {
-        // Archive mode: skip full-file scan — tail is sufficient and archives are numerous.
-        const titles = archiveMode
-          ? { customTitle: null, aiTitle: null, lastPrompt: null, firstUserPrompt: null }
-          : await scanFullFileForTitles(filePath);
-        this.titleCache.set(sessionId, titles);
+        this.titleCache.set(sessionId, await scanFullFileForTitles(filePath));
       }
       const events = await this.tailEvents(filePath, stat.size);
       const cached = this.titleCache.get(sessionId)!;
@@ -235,6 +241,8 @@ export class AgentService {
   dispose(): void {
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     if (this.tickTimer) clearInterval(this.tickTimer);
+    for (const t of this.pendingDrops.values()) clearTimeout(t);
+    this.pendingDrops.clear();
     this.watcher?.close();
     this._onDidChange.dispose();
     this._onDidDrop.dispose();
@@ -246,6 +254,18 @@ export class AgentService {
  * cached title fields. Title cache values win over tail-derived values since
  * they came from the complete file.
  */
+/** Returns all .jsonl file paths under rootDir at any depth. Throws if rootDir is unreadable. */
+async function findJsonlFiles(rootDir: string): Promise<string[]> {
+  const entries = await fsp.readdir(rootDir, { recursive: true, withFileTypes: true });
+  return entries
+    .filter(e => e.isFile() && e.name.endsWith('.jsonl'))
+    .map(e => {
+      // Node 20+ uses `parentPath`; older versions used `path`. Support both.
+      const dirent = e as fs.Dirent & { parentPath?: string; path?: string };
+      return path.join(dirent.parentPath ?? dirent.path ?? '', e.name);
+    });
+}
+
 function buildAgent(filePath: string, mtimeMs: number, events: RawEvent[], titles: TitleCache): Agent {
   const sessionId = sessionIdFromPath(filePath);
   const cwd = resolveCwd(filePath, events);
@@ -260,7 +280,9 @@ function buildAgent(filePath: string, mtimeMs: number, events: RawEvent[], title
   details.aiTitle = titles.aiTitle ?? details.aiTitle;
   details.lastPrompt = titles.lastPrompt ?? details.lastPrompt;
   details.latestUserPrompt = details.latestUserPrompt ?? titles.firstUserPrompt;
-  return { sessionId, transcriptPath: filePath, cwd, projectName, state, activity, mtimeMs, details, subagents: [], agentCallDescs };
+  // Set at construction time so the agent is never briefly at root before buildTree runs.
+  const parentSessionId = parentSessionIdFromPath(filePath);
+  return { sessionId, transcriptPath: filePath, parentSessionId, cwd, projectName, state, activity, mtimeMs, details, subagents: [], agentCallDescs };
 }
 
 /**
