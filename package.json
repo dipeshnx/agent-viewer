@@ -2,7 +2,7 @@
   "name": "agent-viewer",
   "displayName": "Agent Viewer",
   "description": "View running and past Claude Code agents on this machine",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "publisher": "agent-viewer",
   "license": "MIT",
   "repository": {
@@ -41,6 +41,11 @@
         "command": "agentViewer.refresh",
         "title": "Refresh",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "agentViewer.flushQueue",
+        "title": "Flush Event Queue",
+        "category": "Agent Viewer"
       }
     ],
     "menus": {
@@ -51,6 +56,47 @@
           "group": "navigation"
         }
       ]
+    },
+    "configuration": {
+      "title": "Agent Viewer",
+      "properties": {
+        "agentViewer.runningWindowMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0.5,
+          "description": "A session is shown as 'running' for this many minutes after its last file write. Reduce if you want short-burst sessions to flip to idle sooner."
+        },
+        "agentViewer.doneAgeHours": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.1,
+          "description": "Sessions with no activity for this many hours are archived. Lower values reduce memory usage; increase if you want older sessions visible without a manual refresh."
+        },
+        "agentViewer.reconcileIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "How often the watcher reconciler runs. It adds file watchers for newly-active session directories and removes watchers for inactive ones. Lower values catch state transitions faster; higher values reduce CPU."
+        },
+        "agentViewer.activeStatScanIntervalSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 1,
+          "description": "How often known sessions are stat'd to detect resumed-from-done activity. Catches sessions written to without a corresponding chokidar event. Higher values reduce CPU at the cost of slower detection of resumed sessions."
+        },
+        "agentViewer.evictionAgeMultiplier": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Multiplier on doneAgeHours for when done sessions are evicted from memory. 0 (default) = never evict; all archived sessions remain browseable via 'Show N hidden'. Higher values trade browseability for lower memory use — e.g. 10 evicts sessions older than 10× doneAgeHours."
+        },
+        "agentViewer.discoveryIntervalSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 5,
+          "description": "How often we scan ~/.claude/projects/ for newly-created top-level sessions. New sessions in project dirs without other active sessions can only be detected by this scan (others fire chokidar events). Lower values catch new sessions faster; the readdir cost is small."
+        }
+      }
     }
   },
   "scripts": {

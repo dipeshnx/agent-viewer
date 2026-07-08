@@ -11,9 +11,12 @@ function makeAgent(transcriptPath: string): Agent {
     cwd: '/tmp',
     projectName: 'test',
     state: 'done',
-    activity: '',
+    activityHistory: [],
+    model: '',
+    turnCount: 0,
+    contextPct: 0,
     mtimeMs: 0,
-    details: { recentToolCalls: [], recentFiles: [], latestUserPrompt: null, subagentCount: 0 },
+    details: { recentToolCalls: [], recentFiles: [], latestUserPrompt: null, lastPrompt: null, customTitle: null, aiTitle: null, subagentCount: 0 },
     subagents: [],
   };
 }

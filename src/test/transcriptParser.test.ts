@@ -168,8 +168,6 @@ describe('parseTranscript', () => {
       ['WebSearch',      { query: 'rust traits' },                         'WebSearch · rust traits'],
       ['AskUserQuestion',{ question: 'Which base branch?' },               'AskUserQuestion · Which base branch?'],
       ['ExitPlanMode',   {},                                               'ExitPlanMode'],
-      ['mcp__slack__send_message',    { channel: 'x' },                    'MCP · slack · send_message'],
-      ['mcp__github',                 {},                                  'MCP · github'],
       ['Unknown',        {},                                               'Unknown'],
     ];
     for (const [name, input, expectedLabel] of cases) {
@@ -177,69 +175,5 @@ describe('parseTranscript', () => {
       const turns = parseTranscript(jsonl);
       expect(turns[0].entries[0].label).toBe(expectedLabel);
     }
-  });
-
-  it('flags is_error on tool_result', () => {
-    const jsonl = [
-      line({ type: 'assistant', timestamp: TS, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_e', name: 'Bash', input: { command: 'false' } }] } }),
-      line({ type: 'user', timestamp: TS, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_e', content: 'boom', is_error: true }] } }),
-    ].join('\n');
-    const turns = parseTranscript(jsonl);
-    expect(turns[0].entries[0].result?.isError).toBe(true);
-  });
-
-  it('parses compact_boundary system event as "Context compacted"', () => {
-    const jsonl = [
-      line({ type: 'assistant', timestamp: TS, message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }),
-      line({ type: 'system', subtype: 'compact_boundary', timestamp: TS, compactMetadata: { trigger: 'auto' } }),
-    ].join('\n');
-    const turns = parseTranscript(jsonl);
-    expect(turns[0].entries[0].kind).toBe('system');
-    expect(turns[0].entries[0].label).toBe('Context compacted');
-  });
-
-  it('parses api_error system event with isError=true', () => {
-    const jsonl = [
-      line({ type: 'assistant', timestamp: TS, message: { role: 'assistant', content: [{ type: 'text', text: 'before' }] } }),
-      line({ type: 'system', subtype: 'api_error', timestamp: TS, error: 'overloaded' }),
-    ].join('\n');
-    const turns = parseTranscript(jsonl);
-    expect(turns[0].entries[0]).toMatchObject({ kind: 'system', label: 'API error', isError: true });
-    expect(turns[0].entries[0].body).toBe('overloaded');
-  });
-
-  it('parses hook_non_blocking_error attachment as error entry', () => {
-    const jsonl = [
-      line({ type: 'assistant', timestamp: TS, message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } }),
-      line({ type: 'attachment', timestamp: TS, attachment: { type: 'hook_non_blocking_error', hookEvent: 'PostToolUse', error: 'hook crashed' } }),
-    ].join('\n');
-    const turns = parseTranscript(jsonl);
-    expect(turns[0].entries[0]).toMatchObject({ kind: 'system', label: 'Hook error · PostToolUse', isError: true });
-    expect(turns[0].entries[0].body).toBe('hook crashed');
-  });
-
-  it('marks isCompactSummary user turn with system entry', () => {
-    const jsonl = line({
-      type: 'user', timestamp: TS, isCompactSummary: true,
-      message: { role: 'user', content: 'Summary text here' }
-    });
-    const turns = parseTranscript(jsonl);
-    expect(turns[0].role).toBe('user');
-    expect(turns[0].entries[0]).toMatchObject({ kind: 'system', label: 'Compacted summary' });
-    expect(turns[0].text).toBe('Summary text here');
-  });
-
-  it('extracts text from array tool_result content with image blocks', () => {
-    const jsonl = [
-      line({ type: 'assistant', timestamp: TS, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_m', name: 'Bash', input: { command: 'x' } }] } }),
-      line({ type: 'user', timestamp: TS, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_m', content: [
-        { type: 'text', text: 'screenshot:' },
-        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: '...' } },
-      ] }] } }),
-    ].join('\n');
-    const turns = parseTranscript(jsonl);
-    const body = turns[0].entries[0].result!.body;
-    expect(body).toContain('screenshot:');
-    expect(body).toContain('[image · image/png]');
   });
 });

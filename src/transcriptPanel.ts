@@ -11,10 +11,12 @@ import * as vscode from 'vscode';
 import * as fsp from 'fs/promises';
 import MarkdownIt from 'markdown-it';
 import { Agent, Turn, TurnEntry, TurnAttachment } from './types';
-import { parseTranscript } from './transcriptParser';
+import { parseTranscriptWithState, parseTranscriptDelta, ParseState } from './transcriptParser';
 import { logError } from './logger';
+import { readFileSlice, tfs } from './fileUtils';
 
-const md = new MarkdownIt({ html: false, linkify: true, typographer: true });
+const md     = new MarkdownIt({ html: false, linkify: true, typographer: false });
+const mdUser = new MarkdownIt({ html: false, linkify: true, typographer: false, breaks: true });
 
 /** Derives the webview panel tab title from the session's best available name. */
 function transcriptTabTitle(agent: Agent): string {
@@ -24,31 +26,63 @@ function transcriptTabTitle(agent: Agent): string {
 }
 
 /** Valid modes for webview update messages. */
-type IpcMode = 'replace' | 'append' | 'prepend' | 'diag';
+type IpcMode = 'replace' | 'append' | 'prepend' | 'diag' | 'replace_last_turn';
 
 /** Posts an update message to the webview with a compile-time-checked mode. */
 function postUpdate(webview: vscode.Webview, html: string, mode: IpcMode): void {
   webview.postMessage({ command: 'update', html, mode });
 }
 
-const parseCache = new Map<string, { turns: Turn[]; mtimeMs: number }>();
+// Keyed by sessionId → { turns, size, state }. Invalidated by file size change (not mtime),
+// since JSONL files are append-only — size unchanged means no new content.
+// `state` carries the parser's mid-turn context so subsequent reads only need
+// to process new bytes rather than re-parsing the whole file.
+// Capped at PARSE_CACHE_MAX entries (LRU eviction) — long transcripts can be several MB
+// of parsed turns; unbounded growth causes memory pressure over extended sessions.
+const PARSE_CACHE_MAX = 20;
+const parseCache = new Map<string, { turns: Turn[]; size: number; state: ParseState }>();
+
+function parseCacheSet(sessionId: string, value: { turns: Turn[]; size: number; state: ParseState }): void {
+  parseCache.delete(sessionId); // move to end (most-recently-used)
+  parseCache.set(sessionId, value);
+  if (parseCache.size > PARSE_CACHE_MAX) {
+    // Evict the least-recently-used entry (first key in insertion order).
+    parseCache.delete(parseCache.keys().next().value!);
+  }
+}
+
+function parseCacheGet(sessionId: string): { turns: Turn[]; size: number; state: ParseState } | undefined {
+  const entry = parseCache.get(sessionId);
+  if (entry) {
+    parseCache.delete(sessionId); // move to end
+    parseCache.set(sessionId, entry);
+  }
+  return entry;
+}
 const openPanels = new Map<string, vscode.WebviewPanel>();
 // Number of turns we have already rendered into each panel's webview.
 // Used to append only newly-added turns on subsequent updates instead of
 // wiping and re-chunking the whole transcript every time a message arrives.
 const renderedCount = new Map<string, number>();
+// Coalescing guards for per-panel async updates. When a sendTurnsUpdate is running
+// and a newer agent arrives (e.g. from a rapid onDidChange burst), we store it here
+// and re-run once the current update finishes — preventing pile-up under load.
+const panelInflight = new Set<string>();
+const panelLatestAgent = new Map<string, { webview: vscode.Webview; agent: Agent }>();
+// Tracks the agent.mtimeMs at the time of the last completed render per panel.
+// updateTranscriptPanels skips queueing a re-render when mtime hasn't advanced,
+// eliminating unnecessary stat()+readFile() calls on panels that are already current.
+const lastRenderedMtime = new Map<string, number>();
 
 /**
  * Opens (or reveals) the transcript preview panel for the given agent.
- * Forces a fresh parse of the transcript file on each explicit open to avoid
- * serving stale cached turns after the file has been replaced.
+ * Cache is left intact for re-reveals so the panel shows content immediately;
+ * the size-based guard in getTurns handles detecting new content.
  */
 export function openTranscriptPreview(agent: Agent): void {
-  // Force fresh read on explicit user action — bypass any stale cache entry.
-  parseCache.delete(agent.sessionId);
   const existing = openPanels.get(agent.sessionId);
   if (existing) {
-    void sendTurnsUpdate(existing.webview, agent);
+    queuePanelUpdate(agent.sessionId, existing.webview, agent);
     existing.reveal(vscode.ViewColumn.One);
     return;
   }
@@ -63,9 +97,26 @@ export function openTranscriptPreview(agent: Agent): void {
     openPanels.delete(agent.sessionId);
     renderedCount.delete(agent.sessionId);
     parseCache.delete(agent.sessionId);
+    panelInflight.delete(agent.sessionId);
+    panelLatestAgent.delete(agent.sessionId);
+    lastRenderedMtime.delete(agent.sessionId);
+  });
+  // When the panel becomes visible after being hidden, catch up on any
+  // updates that were skipped while it was in the background.
+  panel.onDidChangeViewState(({ webviewPanel }) => {
+    if (webviewPanel.visible) queuePanelUpdate(agent.sessionId, webviewPanel.webview, agent);
   });
   // Show shell immediately — content loads once webview signals ready.
-  panel.webview.html = buildWebviewHtml(agent.projectName);
+  panel.webview.html = buildWebviewHtml(agent);
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (msg.command === 'exportMarkdown') {
+      await handleExportMarkdown(agent, panel);
+    } else if (msg.command === 'openJsonl') {
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(agent.transcriptPath));
+    } else if (msg.command === 'clipboardWrite' && typeof msg.text === 'string') {
+      await vscode.env.clipboard.writeText(msg.text);
+    }
+  });
   renderedCount.delete(agent.sessionId);
   // Declare sub as let so the fallbackTimer closure can reference it after assignment.
   // If the webview crashes or never fires 'ready', send turns anyway after 10s
@@ -73,27 +124,66 @@ export function openTranscriptPreview(agent: Agent): void {
   let sub: vscode.Disposable;
   const fallbackTimer = setTimeout(() => {
     sub.dispose();
-    void sendTurnsUpdate(panel.webview, agent);
+    queuePanelUpdate(agent.sessionId, panel.webview, agent);
   }, 10_000);
   sub = panel.webview.onDidReceiveMessage((msg) => {
     if (msg.command !== 'ready') return;
     clearTimeout(fallbackTimer);
     sub.dispose();
-    void sendTurnsUpdate(panel.webview, agent);
+    queuePanelUpdate(agent.sessionId, panel.webview, agent);
   });
+}
+
+/** Enqueues an update for a panel, starting the drain loop if not already running. */
+function queuePanelUpdate(sessionId: string, webview: vscode.Webview, agent: Agent): void {
+  panelLatestAgent.set(sessionId, { webview, agent });
+  if (!panelInflight.has(sessionId)) {
+    void drainPanelUpdate(sessionId);
+  }
 }
 
 /**
  * Called by the sidebar provider whenever the agent list changes.
- * Refreshes any open transcript panels whose underlying file has a new mtime.
+ * Refreshes any open transcript panels; guards on file size (not mtime) to skip no-op parses.
+ * Uses per-panel coalescing: if an update is already running for a panel, the latest
+ * agent is stored and rendered once the current update finishes.
  */
 export function updateTranscriptPanels(agents: Agent[]): void {
   for (const agent of agents) {
     const panel = openPanels.get(agent.sessionId);
-    if (!panel) continue;
-    const cached = parseCache.get(agent.sessionId);
-    if (cached && cached.mtimeMs === agent.mtimeMs) continue;
-    void sendTurnsUpdate(panel.webview, agent);
+    if (!panel || !panel.visible) continue;
+    // Skip if the file hasn't grown since we last rendered this panel.
+    // agent.mtimeMs is updated by agentService on every processFile, so this
+    // guard is a zero-I/O way to avoid unnecessary stat+readFile calls.
+    if (agent.mtimeMs === lastRenderedMtime.get(agent.sessionId)) continue;
+    queuePanelUpdate(agent.sessionId, panel.webview, agent);
+  }
+}
+
+/**
+ * Drains the coalescing queue for a single panel: runs sendTurnsUpdate with the
+ * latest stored agent, then loops if another update arrived while it was running.
+ */
+async function drainPanelUpdate(sessionId: string): Promise<void> {
+  panelInflight.add(sessionId);
+  try {
+    while (panelLatestAgent.has(sessionId)) {
+      const { webview, agent } = panelLatestAgent.get(sessionId)!;
+      panelLatestAgent.delete(sessionId);
+      try {
+        await sendTurnsUpdate(webview, agent);
+        // Stamp mtime only on success — transient failures (I/O error, lock contention)
+        // should not lock the panel out of retrying on the next tick.
+        lastRenderedMtime.set(sessionId, agent.mtimeMs);
+      } catch (err) {
+        logError('sendTurnsUpdate', err);
+        // Show an error state so the panel doesn't stay on "Loading…" forever.
+        // mtime is intentionally NOT stamped here so the next file change retries.
+        postUpdate(webview, '<div class="empty-state">Error loading transcript.</div>', 'replace');
+      }
+    }
+  } finally {
+    panelInflight.delete(sessionId);
   }
 }
 
@@ -103,7 +193,7 @@ export function updateTranscriptPanels(agents: Agent[]): void {
  * tail-first flush; on subsequent updates it appends only the new turns.
  */
 async function sendTurnsUpdate(webview: vscode.Webview, agent: Agent): Promise<void> {
-  const { turns, bytes } = await getTurns(agent);
+  const { turns, bytes, lastTurnUpdated } = await getTurns(agent);
   if (turns.length === 0) {
     postUpdate(webview, '<div class="empty-state">No turns found in this transcript.</div>', 'replace');
     renderedCount.set(agent.sessionId, 0);
@@ -112,16 +202,24 @@ async function sendTurnsUpdate(webview: vscode.Webview, agent: Agent): Promise<v
   const first = turns[0]?.timestamp;
   const last  = turns[turns.length - 1]?.timestamp;
   const kb = (bytes / 1024).toFixed(1);
-  const diagHtml = `<div class="diag">${turns.length} turns · ${kb} KB · <span data-iso="${esc(first ?? '')}"></span> → <span data-iso="${esc(last ?? '')}"></span></div>`;
+  const diagHtml = `<div class="diag">${turns.length} turns · ${kb} KB · <span data-iso="${esc(first ?? '')}"></span> → <span data-iso="${esc(last ?? '')}"></span> · <span class="diag-sid">${esc(agent.sessionId)}</span></div>`;
 
   const prev = renderedCount.get(agent.sessionId) ?? 0;
   // If turn count went down (file replaced) or we have no prior render, do full replace.
   const needsFullRender = prev === 0 || turns.length < prev;
 
   if (needsFullRender) {
-    // Initial or full re-render: pass diagHtml into flushInChunks so it can be
-    // combined with the first chunk — keeps "Loading…" visible until real content arrives.
-    await flushInChunks(webview, turns, 0, diagHtml);
+    postUpdate(webview, diagHtml, 'diag');
+    await flushInChunks(webview, turns, 0, true);
+  } else if (lastTurnUpdated && prev > 0) {
+    // The previously-rendered last turn was extended by the delta (e.g. tool results
+    // arrived for an in-progress assistant turn). Replace it in the DOM, then append
+    // any turns that came after it.
+    postUpdate(webview, renderTurn(turns[prev - 1]), 'replace_last_turn');
+    if (turns.length > prev) {
+      await flushInChunks(webview, turns, prev);
+    }
+    postUpdate(webview, diagHtml, 'diag');
   } else if (turns.length > prev) {
     // Incremental: append only the new turns, update diag in place.
     await flushInChunks(webview, turns, prev);
@@ -133,7 +231,7 @@ async function sendTurnsUpdate(webview: vscode.Webview, agent: Agent): Promise<v
   renderedCount.set(agent.sessionId, turns.length);
 }
 
-const CHUNK_BYTE_LIMIT = 4_000_000; // 4 MB per chunk — fewer IPC round-trips.
+const CHUNK_BYTE_LIMIT = 512_000; // 512 KB per chunk — keeps extension host responsive between yields.
 const INITIAL_TAIL = 30;            // render last N turns first for fast initial display.
 
 /**
@@ -143,23 +241,24 @@ const INITIAL_TAIL = 30;            // render last N turns first for fast initia
  * replace so the user sees real content immediately; older history is then
  * prepended in reverse-order chunks while the viewport stays stable.
  */
-async function flushInChunks(webview: vscode.Webview, turns: Turn[], startIdx: number, replaceDiag = ''): Promise<void> {
+async function flushInChunks(webview: vscode.Webview, turns: Turn[], startIdx: number, isInitialRender = false): Promise<void> {
   const yld = () => new Promise<void>(resolve => setImmediate(resolve));
   const total = turns.length;
 
   if (startIdx > 0 || total <= INITIAL_TAIL) {
     // Incremental append or small session: simple forward pass.
-    if (replaceDiag) postUpdate(webview, replaceDiag, 'replace');
+    // On initial render, the first post replaces the "Loading…" placeholder.
     let buf = '';
     for (let i = startIdx; i < total; i++) {
       buf += renderTurn(turns[i]) + '\n';
       if (buf.length >= CHUNK_BYTE_LIMIT) {
-        postUpdate(webview, buf, 'append');
+        postUpdate(webview, buf, isInitialRender ? 'replace' : 'append');
+        isInitialRender = false;
         buf = '';
         await yld();
       }
     }
-    if (buf) postUpdate(webview, buf, 'append');
+    if (buf) postUpdate(webview, buf, isInitialRender ? 'replace' : 'append');
     return;
   }
 
@@ -167,31 +266,68 @@ async function flushInChunks(webview: vscode.Webview, turns: Turn[], startIdx: n
   // Phase 1: render the last INITIAL_TAIL turns as one batch and replace Loading…
   // atomically — user sees the most recent content in a single paint, no mid-load flicker.
   const tailStart = total - INITIAL_TAIL;
-  let tailBuf = replaceDiag || '';
+  let tailBuf = '';
   for (let i = tailStart; i < total; i++) {
     tailBuf += renderTurn(turns[i]) + '\n';
   }
-  postUpdate(webview, tailBuf, replaceDiag ? 'replace' : 'append');
+  postUpdate(webview, tailBuf, isInitialRender ? 'replace' : 'append');
   await yld();
 
-  // Phase 2: render earlier turns in forward-order chunks, then prepend them in
-  // reverse order so the oldest chunk ends up at the top. Yield between chunks
-  // to keep the extension host event loop responsive while history loads.
-  const chunks: string[] = [];
-  let buf = '';
+  // Phase 2: accumulate all earlier turns into one string, then send as a single
+  // prepend. Multiple sequential prepends each trigger a layout and scroll
+  // adjustment, causing the content to visually dance even with overflow-anchor.
+  // One atomic prepend means one layout, so the viewport stays stable.
+  // Yield periodically during the build to keep the extension host event loop
+  // responsive, but the DOM insertion itself is a single operation.
+  let prependBuf = '';
   for (let i = 0; i < tailStart; i++) {
-    buf += renderTurn(turns[i]) + '\n';
-    if (buf.length >= CHUNK_BYTE_LIMIT) {
-      chunks.push(buf);
-      buf = '';
-      await yld();
-    }
+    prependBuf += renderTurn(turns[i]) + '\n';
+    if (i % 50 === 49) await yld();
   }
-  if (buf) chunks.push(buf);
+  if (prependBuf) postUpdate(webview, prependBuf, 'prepend');
+}
 
-  for (let i = chunks.length - 1; i >= 0; i--) {
-    postUpdate(webview, chunks[i], 'prepend');
-    await yld();
+/** Formats the agent's transcript as markdown and prompts the user to save it. */
+async function handleExportMarkdown(agent: Agent, panel: vscode.WebviewPanel): Promise<void> {
+  try {
+    // Show the save dialog first so the user gets immediate feedback — reading and
+    // parsing the transcript (potentially megabytes of JSONL) happens afterward.
+    const saveUri = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(`${agent.projectName}-transcript.md`),
+      filters: { Markdown: ['md'] },
+      title: 'Export transcript as Markdown',
+    });
+    if (!saveUri) return;
+
+    const { turns } = await getTurns(agent);
+    const d = agent.details;
+    const title = d.customTitle || d.aiTitle || d.latestUserPrompt || agent.sessionId.slice(0, 8);
+    const lines: string[] = [`# ${title}`, '', `**Session:** \`${agent.sessionId}\``, `**Project:** ${agent.cwd}`, ''];
+
+    for (const turn of turns) {
+      const ts = turn.timestamp ? ` *(${new Date(turn.timestamp).toLocaleString()})* ` : '';
+      if (turn.role === 'user') {
+        lines.push(`## User${ts}`, '');
+        if (turn.text) lines.push(turn.text, '');
+      } else {
+        lines.push(`## Agent${ts}`, '');
+        if (turn.text) lines.push(turn.text, '');
+        for (const entry of turn.entries) {
+          if (entry.kind === 'tool_use') {
+            lines.push(`### ${entry.label}`, '', '```', entry.body, '```', '');
+            if (entry.result) {
+              lines.push(`**Result:**`, '', '```', entry.result.body.slice(0, 2000), '```', '');
+            }
+          }
+        }
+      }
+    }
+
+    await tfs.writeFile(saveUri.fsPath, lines.join('\n'), 'utf-8');
+    vscode.window.showInformationMessage(`Transcript exported to ${saveUri.fsPath}`);
+  } catch (err) {
+    logError('exportMarkdown', err);
+    vscode.window.showErrorMessage(`Export failed: ${(err as Error).message}`);
   }
 }
 
@@ -199,33 +335,67 @@ async function flushInChunks(webview: vscode.Webview, turns: Turn[], startIdx: n
 export function evict(sessionId: string): void {
   parseCache.delete(sessionId);
   renderedCount.delete(sessionId);
+  panelInflight.delete(sessionId);
+  panelLatestAgent.delete(sessionId);
+  lastRenderedMtime.delete(sessionId);
   const panel = openPanels.get(sessionId);
   if (panel) { panel.dispose(); openPanels.delete(sessionId); }
 }
 
 /**
- * Returns parsed turns for the agent, using a mtime-keyed cache to avoid
- * re-parsing unchanged files. Stats the file directly to get the current mtime
- * since agent.mtimeMs may lag slightly behind chokidar events.
+ * Returns parsed turns for the agent. On the first call (or after a cache miss)
+ * it reads the whole file; on subsequent calls it reads only the bytes appended
+ * since the last parse, carrying parser state forward to handle in-progress turns.
+ *
+ * Returns `lastTurnUpdated: true` when the previously-cached final turn was an
+ * in-progress assistant turn that the delta extended — the caller should replace
+ * the last rendered turn in the webview rather than appending.
  */
-async function getTurns(agent: Agent): Promise<{ turns: Turn[]; bytes: number }> {
-  // Stat the file directly to get the current mtime, since agent.mtimeMs may be
-  // stale between file writes and chokidar events.
-  let realMtime = agent.mtimeMs;
+async function getTurns(agent: Agent): Promise<{ turns: Turn[]; bytes: number; lastTurnUpdated: boolean }> {
   let bytes = 0;
   try {
-    const stat = await fsp.stat(agent.transcriptPath);
-    realMtime = stat.mtimeMs;
+    const stat = await tfs.stat(agent.transcriptPath);
     bytes = stat.size;
   } catch (err) { logError(`getTurns stat(${agent.transcriptPath})`, err); }
-  const cached = parseCache.get(agent.sessionId);
-  if (cached && cached.mtimeMs === realMtime) return { turns: cached.turns, bytes };
+
+  const cached = parseCacheGet(agent.sessionId);
+  if (cached && cached.size === bytes) return { turns: cached.turns, bytes, lastTurnUpdated: false };
+
+  if (cached && bytes > cached.size) {
+    // Fast path: only read the bytes appended since the last parse.
+    try {
+      const rawDelta = await readFileSlice(agent.transcriptPath, cached.size, bytes - cached.size);
+      // Trim to the last newline so we never pass a partial JSONL line to the parser.
+      // The untrimmed tail will be included in the next delta read.
+      const lastNl = rawDelta.lastIndexOf('\n');
+      const deltaText = lastNl >= 0 ? rawDelta.slice(0, lastNl + 1) : '';
+      const safeBytes = cached.size + (lastNl >= 0 ? lastNl + 1 : 0);
+      if (!deltaText) return { turns: cached.turns, bytes: cached.size, lastTurnUpdated: false };
+      const hadInProgress = cached.state.currentAssistant !== null;
+      const { turns: deltaTurns, state } = parseTranscriptDelta(deltaText, cached.state);
+      // When the prior state had an in-progress turn, it is the last element of
+      // cached.turns; the delta returns it as deltaTurns[0] (possibly extended).
+      // Replace it rather than appending so the turn count stays consistent.
+      const mergedTurns = hadInProgress && deltaTurns.length > 0
+        ? [...cached.turns.slice(0, -1), ...deltaTurns]
+        : [...cached.turns, ...deltaTurns];
+      // Store safeBytes (last-newline boundary), not raw bytes, so the next delta
+      // starts from a known complete-line offset rather than possibly mid-write.
+      parseCacheSet(agent.sessionId, { turns: mergedTurns, size: safeBytes, state });
+      return { turns: mergedTurns, bytes: safeBytes, lastTurnUpdated: hadInProgress && deltaTurns.length > 0 };
+    } catch (err) {
+      logError(`getTurns delta(${agent.transcriptPath})`, err);
+      // Fall through to full re-parse on error.
+    }
+  }
+
+  // Full parse: first load, cache miss, or delta error fallback.
   let text: string;
-  try { text = await fsp.readFile(agent.transcriptPath, 'utf-8'); }
-  catch (err) { logError(`getTurns readFile(${agent.transcriptPath})`, err); return { turns: [], bytes: 0 }; }
-  const turns = parseTranscript(text);
-  parseCache.set(agent.sessionId, { turns, mtimeMs: realMtime });
-  return { turns, bytes };
+  try { text = await tfs.readFile(agent.transcriptPath, 'utf-8'); }
+  catch (err) { logError(`getTurns readFile(${agent.transcriptPath})`, err); return { turns: [], bytes: 0, lastTurnUpdated: false }; }
+  const { turns, state } = await parseTranscriptWithState(text);
+  parseCacheSet(agent.sessionId, { turns, size: bytes, state });
+  return { turns, bytes, lastTurnUpdated: false };
 }
 
 /** Escapes a string for safe embedding in HTML attribute values and text content. */
@@ -257,7 +427,7 @@ function renderRawDetails(turn: Turn): string {
 /** Renders a user turn as a right-aligned chat bubble with optional attachments. */
 function renderUserTurn(turn: Turn): string {
   const attachHtml = turn.attachments.map(renderAttachment).join('');
-  const textHtml = turn.text ? md.render(turn.text) : '';
+  const textHtml = turn.text ? mdUser.render(turn.text) : '';
   const bubbleInner = (attachHtml ? `<div class="bubble-attachments">${attachHtml}</div>` : '') + textHtml;
   return `<div class="turn user">
     <div class="turn-head">
@@ -294,6 +464,7 @@ function renderAssistantTurn(turn: Turn): string {
       <div class="avatar agent"><svg><use href="#icon-agent"/></svg></div>
       <span class="turn-label">Agent</span>
       <span class="turn-ts">${metaPrefix}<span data-iso="${esc(turn.timestamp)}"></span></span>
+      ${turn.text ? `<button class="copy-btn" data-copy="${esc(turn.text)}" title="Copy response">📋</button>` : ''}
     </div>
     <div class="turn-content"><div class="turn-inner">
       ${toolHtml}${bubbleHtml}${sysHtml}
@@ -373,7 +544,7 @@ function renderEntry(entry: TurnEntry): string {
   const previewHtml = preview ? `<span class="p-preview">${esc(preview)}</span>` : '';
   const autoOpen = bodyCls === 'todos' ? ' open' : '';
   const errorCls = entry.isError ? ' is-error' : '';
-  const rawDetails = rawJsonDetails(entry.rawJson ?? entry.body, 'entry-raw');
+  const rawDetails = rawJsonDetails(entry.rawJson, 'entry-raw');
   const lazyAttr = entry.kind === 'thinking' ? ` data-lazy-body="${esc(entry.body)}"` : '';
   return `<div class="entry ${kindClass}${autoOpen}${errorCls}" data-eid="${entryId(entry)}">
     <div class="entry-header">
@@ -382,7 +553,7 @@ function renderEntry(entry: TurnEntry): string {
       ${previewHtml}
       <span class="entry-caret"><svg><use href="#icon-chevron"/></svg></span>
     </div>
-    <div class="entry-body"${lazyAttr}><div class="entry-body-content ${bodyCls}">${bodyHtml}${resultSection}</div>${rawDetails}</div>
+    <div class="entry-body"${lazyAttr}><div class="entry-body-content ${bodyCls}">${bodyHtml}</div>${resultSection}${rawDetails}</div>
   </div>`;
 }
 
@@ -394,8 +565,9 @@ function renderResultSection(result: TurnEntry): string {
   const markerIcon = result.isError
     ? '<svg class="result-marker-icon"><use href="#icon-warning"/></svg>'
     : '<svg class="result-marker-icon"><use href="#icon-return"/></svg>';
+  const caretIcon = '<svg class="result-caret"><use href="#icon-chevron"/></svg>';
   return `<div class="result-section${errorCls}">
-    <div class="result-label">${markerIcon}<span>${esc(result.label)}</span>${preview ? `<span class="p-preview">${esc(preview)}</span>` : ''}</div>
+    <div class="result-label">${markerIcon}<span>${esc(result.label)}</span>${preview ? `<span class="p-preview">${esc(preview)}</span>` : ''}${caretIcon}</div>
     <div class="result-body ${bodyCls}">${bodyHtml}</div>
   </div>`;
 }
@@ -454,8 +626,23 @@ function renderAttachment(att: TurnAttachment): string {
 }
 
 /** Returns the full HTML shell for the transcript webview panel, including all CSS and JS. */
-function buildWebviewHtml(title: string): string {
+function buildWebviewHtml(agent: Agent): string {
+  const { projectName: title, transcriptPath, sessionId } = agent;
   const turnsHtml = '<div class="empty-state loading">Loading\u2026</div>';
+  const toolbarHtml = `<div class="toolbar">
+  <button class="tb-btn" id="tb-search-btn" title="Search (Ctrl+F)">\ud83d\udd0d Search</button>
+  <input class="tb-search-input" id="tb-search-input" placeholder="Search\u2026" />
+  <span class="tb-search-nav" id="tb-search-nav">
+    <button class="tb-btn tb-nav-btn" id="tb-prev-btn" title="Previous match">\u2191</button>
+    <span class="tb-match-count" id="tb-match-count"></span>
+    <button class="tb-btn tb-nav-btn" id="tb-next-btn" title="Next match">\u2193</button>
+  </span>
+  <button class="tb-btn tb-jump" id="tb-jump-btn" title="Jump to latest">\u2193 Latest</button>
+  <button class="tb-btn" id="tb-export-btn" title="Export as markdown">\ud83d\udcbe Export</button>
+  <button class="tb-btn tb-copy" data-copy="${esc(transcriptPath)}" title="Copy file path">\ud83d\udccb Path</button>
+  <button class="tb-btn tb-copy" data-copy="${esc(sessionId)}" title="Copy session ID">\ud83d\udd11 Session ID</button>
+  <button class="tb-btn" id="tb-open-jsonl-btn" title="Open JSONL in editor">\ud83d\udcc2 Open JSONL</button>
+</div>`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -464,7 +651,7 @@ function buildWebviewHtml(title: string): string {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
-html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; }
+html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; display: flex; flex-direction: column; }
 
 :root {
   --json-key:  var(--vscode-symbolIcon-variableForeground, #9cdcfe);
@@ -473,14 +660,16 @@ html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-ba
   --json-bool: var(--vscode-debugTokenExpression-boolean, var(--vscode-symbolIcon-keywordForeground, #569cd6));
 }
 
-.scroll { height: 100vh; overflow-y: auto; padding: 8px 0 40px; }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 0 40px; }
 .scroll::-webkit-scrollbar { width: 8px; }
 .scroll::-webkit-scrollbar-track { background: transparent; }
 .scroll::-webkit-scrollbar-thumb { background: var(--vscode-scrollbarSlider-background); }
 
 .empty-state { padding: 32px 14px; color: var(--vscode-descriptionForeground); font-size: 12px; }
 .empty-state.loading { opacity: 0.5; }
-.diag { padding: 6px 14px; font-size: 10px; color: var(--vscode-descriptionForeground); border-bottom: 1px solid var(--vscode-input-border); font-family: "Cascadia Code",Consolas,monospace; opacity: 0.6; }
+.diag-footer { flex-shrink: 0; }
+.diag { padding: 5px 14px; font-size: 10px; color: var(--vscode-descriptionForeground); border-top: 1px solid var(--vscode-input-border); font-family: "Cascadia Code",Consolas,monospace; opacity: 0.6; }
+.diag-sid { opacity: 0.7; user-select: all; }
 
 .turn { padding: 10px 14px; }
 .turn-head { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
@@ -600,9 +789,9 @@ html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-ba
 .result-section.is-error .result-label { color: #f85149; }
 .result-section.is-error { border-top-color: color-mix(in srgb, #f85149 40%, transparent); }
 
-.entry-body { display: none; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
+.entry-body { display: none; border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
 .entry.open > .entry-body { display: block; }
-.entry-body-content { max-height: 200px; overflow-y: auto; padding: 6px 10px 8px; font-size: 11px; color: var(--vscode-editor-foreground); line-height: 1.5; }
+.entry-body-content { max-height: 180px; overflow-y: auto; padding: 5px 10px 4px; font-size: 11px; color: var(--vscode-editor-foreground); line-height: 1.4; }
 .entry-raw { border-radius: 0 0 7px 7px; border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
 
 .entry-body-content.json { font-family: "Cascadia Code","Fira Code",Consolas,monospace; white-space: pre; word-break: normal; }
@@ -625,12 +814,18 @@ html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-ba
 .entry-body-content.raw { font-family: "Cascadia Code","Fira Code",Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
 .entry-body-content.raw pre { margin: 0; background: none; border: none; padding: 0; }
 .entry-body-content.raw code { font-family: inherit; background: none; border: none; padding: 0; color: var(--vscode-editor-foreground); }
-.result-section { margin-top: 8px; border-top: 1px solid var(--vscode-input-border); padding-top: 6px; }
-.result-label { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--vscode-symbolIcon-variableForeground); font-weight: 500; margin-bottom: 5px; }
+.result-section { margin-top: 0; border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent); padding: 3px 10px 4px; }
+.result-label { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--vscode-symbolIcon-variableForeground); font-weight: 500; cursor: pointer; user-select: none; padding: 1px 0; }
+.result-label:hover { color: var(--vscode-foreground); }
+.result-caret { width: 10px; height: 10px; flex-shrink: 0; margin-left: auto; opacity: 0.5; transition: transform 0.15s; }
+.result-section.open .result-caret { transform: rotate(90deg); }
 .result-marker-icon { width: 11px; height: 11px; flex-shrink: 0; }
-.result-body { font-size: 11px; color: var(--vscode-descriptionForeground); line-height: 1.5; max-height: 160px; overflow-y: auto; }
+.result-body { display: none; font-size: 10.5px; color: var(--vscode-editor-foreground); line-height: 1.35; max-height: 200px; overflow-y: auto; margin-top: 3px; }
+.result-section.open .result-body { display: block; }
 .result-body.raw { font-family: "Cascadia Code","Fira Code",Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
-.result-body.json { font-family: "Cascadia Code","Fira Code",Consolas,monospace; white-space: pre; }
+.result-body pre { white-space: pre-wrap; word-break: break-all; }
+.result-body.raw pre, .result-body.raw code { margin: 0; padding: 0; background: none; border: none; font-family: inherit; color: inherit; }
+.result-body.json { font-family: "Cascadia Code","Fira Code",Consolas,monospace; white-space: pre-wrap; word-break: break-all; }
 .result-body.md p { margin: 0 0 0.3em; }
 .result-body.md p:last-child { margin: 0; }
 .todo-list { list-style: none; padding: 0; margin: 0; }
@@ -640,9 +835,15 @@ html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-ba
 .todo-txt.done { text-decoration: line-through; opacity: 0.5; }
 .todo-txt.active { color: var(--vscode-focusBorder); }
 
-.lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 100; align-items: center; justify-content: center; cursor: zoom-out; }
+.lightbox { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.82); z-index: 100; align-items: center; justify-content: center; cursor: zoom-out; }
 .lightbox.open { display: flex; }
-.lightbox img { max-width: 90vw; max-height: 90vh; object-fit: contain; border-radius: 6px; }
+.lightbox img { max-width: 90vw; max-height: 90vh; object-fit: contain; border-radius: 6px; cursor: default; }
+.lb-nav { position: absolute; top: 50%; transform: translateY(-50%); background: rgba(255,255,255,0.12); border: none; color: #fff; font-size: 36px; line-height: 1; width: 44px; height: 64px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; opacity: 0.7; transition: opacity 0.15s, background 0.15s; z-index: 101; }
+.lb-nav:hover { opacity: 1; background: rgba(255,255,255,0.22); }
+.lb-nav:disabled { opacity: 0.15; cursor: default; }
+.lb-prev { left: 14px; }
+.lb-next { right: 14px; }
+.lb-counter { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.55); color: #fff; font-size: 11px; padding: 2px 10px; border-radius: 10px; pointer-events: none; }
 
 .bubble-raw { border-top: 1px solid color-mix(in srgb, var(--vscode-input-border) 60%, transparent); overflow: hidden; }
 .entry-raw.bubble-raw { border-top-color: color-mix(in srgb, currentColor 20%, transparent); }
@@ -652,6 +853,50 @@ html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-ba
 .bubble-raw[open] summary::before { transform: rotate(90deg); }
 .bubble-raw summary:hover { background: rgba(128,128,128,0.06); }
 .bubble-raw-body { padding: 6px 10px 8px; font-size: 11px; font-family: "Cascadia Code","Fira Code",Consolas,monospace; white-space: pre; word-break: normal; overflow-x: auto; }
+.toolbar {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; gap: 4px;
+  padding: 4px 8px;
+  background: var(--vscode-editor-background);
+  border-bottom: 1px solid var(--vscode-input-border);
+}
+.tb-btn {
+  background: none; border: 1px solid transparent; border-radius: 4px;
+  color: var(--vscode-descriptionForeground); cursor: pointer;
+  padding: 2px 8px; font-size: 11px; font-family: inherit;
+  white-space: nowrap;
+}
+.tb-btn:hover { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-foreground); border-color: var(--vscode-input-border); }
+.tb-search-input {
+  flex: 1; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border);
+  color: var(--vscode-input-foreground); border-radius: 4px;
+  padding: 2px 8px; font-size: 11px; font-family: inherit; outline: none; display: none;
+}
+.tb-search-input.visible { display: block; }
+.tb-search-input:focus { border-color: var(--vscode-focusBorder); }
+.tb-search-nav { display: none; align-items: center; gap: 2px; }
+.tb-search-nav.visible { display: flex; }
+.tb-nav-btn { padding: 2px 5px; }
+.tb-match-count { font-size: 10px; color: var(--vscode-descriptionForeground); white-space: nowrap; min-width: 3em; text-align: center; }
+.tb-jump { display: none; margin-left: auto; }
+.tb-jump.visible { display: inline-block; }
+.ctx-menu { position: fixed; z-index: 9999; background: var(--vscode-menu-background, #1e1e1e); border: 1px solid var(--vscode-menu-border, #454545); border-radius: 4px; padding: 4px 0; box-shadow: 0 4px 12px rgba(0,0,0,0.4); display: none; min-width: 160px; }
+.ctx-menu.visible { display: block; }
+.ctx-menu-item { padding: 5px 12px; font-size: 12px; cursor: pointer; color: var(--vscode-menu-foreground, #ccc); white-space: nowrap; }
+.ctx-menu-item:hover { background: var(--vscode-menu-selectionBackground, #094771); color: var(--vscode-menu-selectionForeground, #fff); }
+.ctx-menu-sep { height: 1px; background: var(--vscode-menu-separatorBackground, #454545); margin: 4px 0; }
+.search-highlight { background: rgba(255,200,0,0.35); border-radius: 2px; color: inherit; }
+.search-highlight-active { background: rgba(255,160,0,0.75); color: #000; }
+.copy-btn {
+  display: none; background: none; border: none; cursor: pointer;
+  color: var(--vscode-descriptionForeground); padding: 1px 4px;
+  font-size: 11px; border-radius: 3px; margin-left: 4px;
+}
+.turn-head:hover .copy-btn { display: inline-flex; align-items: center; }
+.copy-btn:hover { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-foreground); }
+body { display: flex; flex-direction: column; }
+.toolbar { flex-shrink: 0; }
+.scroll { flex: 1; height: unset !important; }
 </style>
 </head>
 <body>
@@ -703,13 +948,24 @@ html, body { height: 100vh; overflow: hidden; background: var(--vscode-editor-ba
   </symbol>
 </svg>
 
-<div class="lightbox" id="lightbox">
-  <img id="lightbox-img" src="" alt="">
+<div class="ctx-menu" id="ctx-menu">
+  <div class="ctx-menu-item" id="ctx-copy">Copy</div>
+  <div class="ctx-menu-sep"></div>
+  <div class="ctx-menu-item" id="ctx-format-code">Format as code</div>
 </div>
 
+<div class="lightbox" id="lightbox">
+  <button class="lb-nav lb-prev" id="lb-prev" title="Previous image">&#8249;</button>
+  <img id="lightbox-img" src="" alt="">
+  <button class="lb-nav lb-next" id="lb-next" title="Next image">&#8250;</button>
+  <div class="lb-counter" id="lb-counter"></div>
+</div>
+
+${toolbarHtml}
 <div class="scroll" id="scroll">
 ${turnsHtml}
 </div>
+<div class="diag-footer" id="diag-footer"></div>
 
 <script>
   const scroll = document.getElementById('scroll');
@@ -751,12 +1007,26 @@ ${turnsHtml}
 
   // Delegated click handling — attached once, works for any future content.
   scroll.addEventListener('click', (ev) => {
-    const summary = ev.target.closest && ev.target.closest('summary');
+    const t = ev.target;
+    const copyBtn = t.closest?.('.copy-btn');
+    if (copyBtn) {
+      navigator.clipboard.writeText(copyBtn.dataset.copy || '').catch(() => {});
+      const orig = copyBtn.textContent;
+      copyBtn.textContent = '✓';
+      setTimeout(() => { copyBtn.textContent = orig; }, 1200);
+      return;
+    }
+    const summary = t.closest?.('summary');
     if (summary) {
       const details = summary.closest('details.bubble-raw');
       if (details && !details.open) renderRawBody(details); // open is old state at click time
     }
-    const header = ev.target.closest && ev.target.closest('.entry-header');
+    const resultLabel = t.closest?.('.result-label');
+    if (resultLabel) {
+      resultLabel.closest('.result-section')?.classList.toggle('open');
+      return;
+    }
+    const header = t.closest?.('.entry-header');
     if (header) {
       const entry = header.closest('.entry');
       if (entry) {
@@ -771,10 +1041,11 @@ ${turnsHtml}
       }
       return;
     }
-    const img = ev.target.closest && ev.target.closest('.attach-image');
-    if (img) {
-      document.getElementById('lightbox-img').src = img.querySelector('img').src;
-      document.getElementById('lightbox').classList.add('open');
+    const imgWrap = t.closest?.('.attach-image');
+    if (imgWrap) {
+      const allImgs = Array.from(scroll.querySelectorAll('.attach-image img'));
+      const clicked = imgWrap.querySelector('img');
+      lbOpen(allImgs.map(el => ({ src: el.src, alt: el.alt })), allImgs.indexOf(clicked));
     }
   });
   function scrollToBottom() {
@@ -791,25 +1062,85 @@ ${turnsHtml}
     userScrolled = !atBottom;
   });
 
-  document.getElementById('lightbox').addEventListener('click', () => {
-    document.getElementById('lightbox').classList.remove('open');
+  const jumpBtn = document.getElementById('tb-jump-btn');
+
+  function updateJumpVisibility() {
+    const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
+    if (jumpBtn) jumpBtn.classList.toggle('visible', !atBottom);
+  }
+
+  jumpBtn && jumpBtn.addEventListener('click', () => scrollToBottom());
+
+  // Gallery lightbox state
+  let lbImages = [];
+  let lbIndex = 0;
+  const lightbox = document.getElementById('lightbox');
+  const lbImg = document.getElementById('lightbox-img');
+  const lbCounter = document.getElementById('lb-counter');
+  const lbPrev = document.getElementById('lb-prev');
+  const lbNext = document.getElementById('lb-next');
+
+  function lbShow(idx) {
+    lbIndex = Math.max(0, Math.min(idx, lbImages.length - 1));
+    const entry = lbImages[lbIndex];
+    lbImg.src = entry.src;
+    lbImg.alt = entry.alt;
+    const hasMultiple = lbImages.length > 1;
+    lbCounter.textContent = hasMultiple ? (lbIndex + 1) + ' / ' + lbImages.length : '';
+    lbPrev.disabled = lbIndex === 0;
+    lbNext.disabled = lbIndex === lbImages.length - 1;
+  }
+
+  function lbOpen(imgs, idx) {
+    lbImages = imgs;
+    const hasMultiple = imgs.length > 1;
+    lbPrev.style.display = hasMultiple ? '' : 'none';
+    lbNext.style.display = hasMultiple ? '' : 'none';
+    lightbox.classList.add('open');
+    lbShow(idx);
+  }
+
+  function lbClose() { lightbox.classList.remove('open'); lbImg.src = ''; }
+
+  lightbox.addEventListener('click', (ev) => {
+    if (ev.target === lightbox || ev.target === lbImg) lbClose();
   });
+  lbPrev.addEventListener('click', (ev) => { ev.stopPropagation(); lbShow(lbIndex - 1); });
+  lbNext.addEventListener('click', (ev) => { ev.stopPropagation(); lbShow(lbIndex + 1); });
+
 
   let openEidsAtReplace = new Set();
   window.addEventListener('message', e => {
     if (e.data?.command !== 'update') return;
-    if (!['replace', 'append', 'prepend', 'diag'].includes(e.data.mode)) return;
+    if (!['replace', 'append', 'prepend', 'diag', 'replace_last_turn'].includes(e.data.mode)) return;
     const wasAtBottom = !userScrolled;
     if (e.data.mode === 'diag') {
-      // Replace just the diagnostic banner, leave content intact.
-      const existing = scroll.querySelector('.diag');
-      if (existing) {
+      const footer = document.getElementById('diag-footer');
+      if (footer) footer.innerHTML = e.data.html;
+      stampTimestamps();
+      return;
+    }
+    if (e.data.mode === 'replace_last_turn') {
+      const allTurns = scroll.querySelectorAll('.turn');
+      const lastTurn = allTurns[allTurns.length - 1];
+      if (lastTurn) {
+        const openEids = new Set([...lastTurn.querySelectorAll('.entry.open[data-eid]')].map(el => el.getAttribute('data-eid')));
         const tmp = document.createElement('div');
         tmp.innerHTML = e.data.html;
-        const fresh = tmp.firstElementChild;
-        if (fresh) existing.replaceWith(fresh);
+        const newTurn = tmp.firstElementChild;
+        if (newTurn) {
+          if (openEids.size > 0) {
+            newTurn.querySelectorAll('.entry[data-eid]').forEach(el => {
+              if (openEids.has(el.getAttribute('data-eid'))) el.classList.add('open');
+            });
+          }
+          lastTurn.replaceWith(newTurn);
+        }
       }
       stampTimestamps();
+      if (wasAtBottom) scrollToBottom();
+      updateJumpVisibility();
+      reapplySearch();
       return;
     }
     if (e.data.mode === 'replace') {
@@ -846,11 +1177,188 @@ ${turnsHtml}
     }
     stampTimestamps();
     if (wasAtBottom) scrollToBottom();
+    updateJumpVisibility();
+    reapplySearch();
   });
 
   stampTimestamps();
   scrollToBottom();
+
+  const searchBtn   = document.getElementById('tb-search-btn');
+  const searchInput = document.getElementById('tb-search-input');
+  const searchNav   = document.getElementById('tb-search-nav');
+  const prevBtn     = document.getElementById('tb-prev-btn');
+  const nextBtn     = document.getElementById('tb-next-btn');
+  const matchCount  = document.getElementById('tb-match-count');
+  let _matchIdx = 0;
+
+  function clearHighlights() {
+    const marks = scroll.querySelectorAll('.search-highlight');
+    if (!marks.length) return;
+    marks.forEach(el => el.replaceWith(document.createTextNode(el.textContent)));
+    scroll.normalize();
+  }
+
+  function updateMatchCount(all) {
+    if (!all.length) { matchCount.textContent = 'No matches'; return; }
+    matchCount.textContent = (_matchIdx + 1) + ' / ' + all.length;
+  }
+
+  function scrollToMatch(all, idx) {
+    all.forEach(el => el.classList.remove('search-highlight-active'));
+    if (!all.length) return;
+    _matchIdx = (idx + all.length) % all.length;
+    all[_matchIdx].classList.add('search-highlight-active');
+    all[_matchIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    updateMatchCount(all);
+  }
+
+  function highlightText(query) {
+    clearHighlights();
+    _matchIdx = 0;
+    if (!query) { searchNav.classList.remove('visible'); return; }
+    const walker = document.createTreeWalker(scroll, NodeFilter.SHOW_TEXT, null);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const lq = query.toLowerCase();
+    for (const node of nodes) {
+      let cur = node;
+      while (cur && cur.textContent) {
+        const idx = cur.textContent.toLowerCase().indexOf(lq);
+        if (idx === -1) break;
+        const matchNode = cur.splitText(idx);
+        const rest = matchNode.splitText(query.length);
+        const span = document.createElement('span');
+        span.className = 'search-highlight';
+        span.appendChild(matchNode);
+        rest.parentNode.insertBefore(span, rest);
+        cur = rest;
+      }
+    }
+    const all = [...scroll.querySelectorAll('.search-highlight')];
+    searchNav.classList.toggle('visible', all.length > 0);
+    scrollToMatch(all, 0);
+  }
+
+  function navigateMatch(dir) {
+    const all = [...scroll.querySelectorAll('.search-highlight')];
+    if (!all.length) return;
+    scrollToMatch(all, _matchIdx + dir);
+  }
+
+  function reapplySearch() {
+    const q = searchInput && searchInput.classList.contains('visible') ? searchInput.value : '';
+    if (q) highlightText(q);
+  }
+
+  let _hlTimer;
+  function highlightDebounced(query) {
+    clearTimeout(_hlTimer);
+    _hlTimer = setTimeout(() => highlightText(query), 200);
+  }
+
+  prevBtn && prevBtn.addEventListener('click', () => navigateMatch(-1));
+  nextBtn && nextBtn.addEventListener('click', () => navigateMatch(1));
+
+  searchBtn && searchBtn.addEventListener('click', () => {
+    searchInput.classList.toggle('visible');
+    if (searchInput.classList.contains('visible')) searchInput.focus();
+    else { clearHighlights(); searchInput.value = ''; searchNav.classList.remove('visible'); }
+  });
+
+  searchInput && searchInput.addEventListener('input', () => highlightDebounced(searchInput.value));
+  searchInput && searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      clearHighlights(); searchInput.value = '';
+      searchInput.classList.remove('visible');
+      searchNav.classList.remove('visible');
+      searchInput.blur();
+    }
+    if (e.key === 'Enter') navigateMatch(e.shiftKey ? -1 : 1);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (lightbox.classList.contains('open')) {
+      if (e.key === 'ArrowLeft')  { lbShow(lbIndex - 1); e.preventDefault(); }
+      if (e.key === 'ArrowRight') { lbShow(lbIndex + 1); e.preventDefault(); }
+      if (e.key === 'Escape')     { lbClose(); }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
+      e.preventDefault();
+      if (searchInput) { searchInput.classList.add('visible'); searchInput.focus(); }
+    }
+  });
+
+  const ctxMenu = document.getElementById('ctx-menu');
+  let _ctxSel = '';
+  let _ctxRange = null;
+  let _ctxTarget = null;
+  function hideCtxMenu() { ctxMenu.classList.remove('visible'); }
+  document.addEventListener('contextmenu', e => {
+    if (!scroll.contains(e.target)) return;
+    e.preventDefault();
+    const s = window.getSelection();
+    _ctxSel = s && !s.isCollapsed ? s.toString().trim() : '';
+    _ctxRange = s && s.rangeCount > 0 && !s.isCollapsed ? s.getRangeAt(0).cloneRange() : null;
+    _ctxTarget = e.target;
+    const copyItem = document.getElementById('ctx-copy');
+    const sep = ctxMenu.querySelector('.ctx-menu-sep');
+    if (copyItem) copyItem.style.opacity = _ctxSel ? '1' : '0.4';
+    if (sep) sep.style.display = _ctxSel ? '' : 'none';
+    ctxMenu.style.left = e.clientX + 'px';
+    ctxMenu.style.top  = e.clientY + 'px';
+    ctxMenu.classList.add('visible');
+  });
+  document.addEventListener('click', hideCtxMenu);
+  ctxMenu.addEventListener('click', e => {
+    const item = e.target.closest && e.target.closest('.ctx-menu-item');
+    if (!item) return;
+    e.stopPropagation();
+    hideCtxMenu();
+    if (item.id === 'ctx-copy') {
+      if (_ctxSel) vscode.postMessage({ command: 'clipboardWrite', text: _ctxSel });
+    } else if (item.id === 'ctx-format-code') {
+      const fmtCode = raw => {
+        try { return { html: jsonHlTs(JSON.stringify(JSON.parse(raw), null, 2)), isJson: true }; } catch {}
+        const esc2 = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        return { html: esc2(raw), isJson: false };
+      };
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'background:var(--vscode-textCodeBlock-background,#1e1e1e);color:inherit;padding:8px 12px;border-radius:3px;overflow:auto;font-family:var(--vscode-editor-font-family,monospace);font-size:12px;margin:4px 0;white-space:pre-wrap;';
+      if (_ctxRange) {
+        const { html } = fmtCode(_ctxRange.toString());
+        _ctxRange.deleteContents();
+        pre.innerHTML = html;
+        _ctxRange.insertNode(pre);
+        _ctxRange = null;
+      } else if (_ctxTarget) {
+        const body = _ctxTarget.closest && (_ctxTarget.closest('.bubble-content') || _ctxTarget.closest('.entry-body-content') || _ctxTarget.closest('.turn-inner'));
+        if (body) {
+          const { html } = fmtCode(body.innerText);
+          body.innerHTML = '';
+          pre.innerHTML = html;
+          body.appendChild(pre);
+        }
+      }
+    }
+  });
+
   const vscode = acquireVsCodeApi();
+  document.getElementById('tb-export-btn')?.addEventListener('click', () => {
+    vscode.postMessage({ command: 'exportMarkdown' });
+  });
+  document.getElementById('tb-open-jsonl-btn')?.addEventListener('click', () => {
+    vscode.postMessage({ command: 'openJsonl' });
+  });
+  document.querySelectorAll('.tb-copy').forEach(btn => {
+    btn.addEventListener('click', () => {
+      navigator.clipboard.writeText(btn.dataset.copy || '').catch(() => {});
+      const orig = btn.textContent;
+      btn.textContent = '✓ Copied';
+      setTimeout(() => { btn.textContent = orig; }, 1400);
+    });
+  });
   vscode.postMessage({ command: 'ready' });
 </script>
 </body>
